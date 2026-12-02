@@ -4804,7 +4804,7 @@ static void nvme_cq_notifier(EventNotifier *e)
 static int nvme_init_cq_ioeventfd(NvmeCQueue *cq)
 {
     NvmeCtrl *n = cq->ctrl;
-    uint16_t offset = (cq->cqid << 3) + (1 << 2);
+    uint32_t offset = (cq->cqid << 3) + (1 << 2);
     int ret;
 
     ret = event_notifier_init(&cq->notifier, 0);
@@ -4833,7 +4833,7 @@ static void nvme_sq_notifier(EventNotifier *e)
 static int nvme_init_sq_ioeventfd(NvmeSQueue *sq)
 {
     NvmeCtrl *n = sq->ctrl;
-    uint16_t offset = sq->sqid << 3;
+    uint32_t offset = sq->sqid << 3;
     int ret;
 
     ret = event_notifier_init(&sq->notifier, 0);
@@ -4870,7 +4870,7 @@ static void nvme_sq_cancel_inflight(NvmeSQueue *sq, uint16_t status)
 
 static void nvme_free_sq(NvmeSQueue *sq, NvmeCtrl *n)
 {
-    uint16_t offset = sq->sqid << 3;
+    uint32_t offset = sq->sqid << 3;
 
     n->sq[sq->sqid] = NULL;
     qemu_bh_delete(sq->bh);
@@ -5604,7 +5604,7 @@ static uint16_t nvme_get_log(NvmeCtrl *n, NvmeRequest *req)
 static void nvme_free_cq(NvmeCQueue *cq, NvmeCtrl *n)
 {
     PCIDevice *pci = PCI_DEVICE(n);
-    uint16_t offset = (cq->cqid << 3) + (1 << 2);
+    uint32_t offset = (cq->cqid << 3) + (1 << 2);
 
     n->cq[cq->cqid] = NULL;
     qemu_bh_delete(cq->bh);
@@ -7448,7 +7448,8 @@ static uint16_t nvme_dbbuf_config(NvmeCtrl *n, const NvmeRequest *req)
             sq->ei_addr = eis_addr + (i << 3);
             stl_le_pci_dma(pci, sq->db_addr, sq->tail, MEMTXATTRS_UNSPECIFIED);
 
-            if (n->params.ioeventfd && sq->sqid != 0) {
+            if (n->params.ioeventfd && sq->sqid != 0 &&
+                !sq->ioeventfd_enabled) {
                 if (!nvme_init_sq_ioeventfd(sq)) {
                     sq->ioeventfd_enabled = true;
                 }
@@ -7461,7 +7462,8 @@ static uint16_t nvme_dbbuf_config(NvmeCtrl *n, const NvmeRequest *req)
             cq->ei_addr = eis_addr + (i << 3) + (1 << 2);
             stl_le_pci_dma(pci, cq->db_addr, cq->head, MEMTXATTRS_UNSPECIFIED);
 
-            if (n->params.ioeventfd && cq->cqid != 0) {
+            if (n->params.ioeventfd && cq->cqid != 0 &&
+                !cq->ioeventfd_enabled) {
                 if (!nvme_init_cq_ioeventfd(cq)) {
                     cq->ioeventfd_enabled = true;
                 }

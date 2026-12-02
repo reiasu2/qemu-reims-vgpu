@@ -35,10 +35,14 @@ struct whpx_breakpoints {
 struct whpx_state {
     uint64_t mem_quota;
     WHV_PARTITION_HANDLE partition;
+    GHashTable *doorbells;
     uint64_t exception_exit_bitmap;
     int32_t running_cpus;
     struct whpx_breakpoints breakpoints;
     bool step_pending;
+    bool doorbells_enabled;
+    bool doorbells_dirty;
+    bool in_memory_transaction;
 
     bool kernel_irqchip_allowed;
     bool kernel_irqchip_required;
@@ -99,6 +103,11 @@ void whpx_apic_get(APICCommonState *s);
  * on all versions and are not critical for basic functionality.
  */
 #define LIST_WINHVPLATFORM_FUNCTIONS_SUPPLEMENTAL(X) \
+  X(HRESULT, WHvCreateNotificationPort, (WHV_PARTITION_HANDLE Partition, \
+        const WHV_NOTIFICATION_PORT_PARAMETERS *Parameters, \
+        HANDLE EventHandle, WHV_NOTIFICATION_PORT_HANDLE *PortHandle)) \
+  X(HRESULT, WHvDeleteNotificationPort, (WHV_PARTITION_HANDLE Partition, \
+        WHV_NOTIFICATION_PORT_HANDLE PortHandle)) \
   X(HRESULT, WHvSuspendPartitionTime, (WHV_PARTITION_HANDLE Partition)) \
   X(HRESULT, WHvRequestInterrupt, (WHV_PARTITION_HANDLE Partition, \
         WHV_INTERRUPT_CONTROL* Interrupt, UINT32 InterruptControlSize)) \

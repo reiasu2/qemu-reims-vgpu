@@ -552,10 +552,12 @@ void whpx_set_registers(CPUState *cpu, WHPXStateLevel level)
     /* Assumes that cpu_synchronize_all_post_reset() runs cpu 0 first. */
     if (level == WHPX_LEVEL_RESET_STATE && cpu->cpu_index == 0 &&
         whp_dispatch.WHvResetPartition) {
+        whpx_doorbells_set_enabled(false);
         hr = whp_dispatch.WHvResetPartition(whpx->partition);
         if (FAILED(hr)) {
             error_report("WHPX: Failed to reset partition, hr=%08lx", hr);
         }
+        whpx_doorbells_set_enabled(true);
     }
 
     /* Reset hypervisor-owned TSC deadline, where Hyper-V has the register. */

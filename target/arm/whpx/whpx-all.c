@@ -472,7 +472,9 @@ int whpx_vcpu_run(CPUState *cpu)
                 whpx_psci_cpu_off(arm_cpu);
             }
             /* Partition-wide reset, to reset state for reboots to succeed. */
+            whpx_doorbells_set_enabled(false);
             whp_dispatch.WHvResetPartition(whpx->partition);
+            whpx_doorbells_set_enabled(true);
             bql_unlock();
             break;
         case WHvRunVpExitReasonNone:

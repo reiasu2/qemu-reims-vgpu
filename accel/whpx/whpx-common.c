@@ -22,6 +22,7 @@
 #include "hw/core/boards.h"
 #include "hw/intc/ioapic.h"
 #include "qemu/error-report.h"
+#include "qemu/event_notifier.h"
 #include "qemu/target-info.h"
 #include "qapi/error.h"
 #include "qapi/qapi-types-common.h"
@@ -548,24 +549,34 @@ static void whpx_set_phys_mem(MemoryRegionSection *section, bool add)
     }
 }
 
+static void whpx_doorbells_invalidate_section(MemoryRegionSection *section);
+
 static void whpx_region_add(MemoryListener *listener,
                            MemoryRegionSection *section)
 {
     whpx_set_phys_mem(section, true);
+    whpx_doorbells_invalidate_section(section);
 }
 
 static void whpx_region_del(MemoryListener *listener,
                            MemoryRegionSection *section)
 {
     whpx_set_phys_mem(section, false);
+    whpx_doorbells_invalidate_section(section);
 }
 
 static void whpx_transaction_begin(MemoryListener *listener)
 {
+    whpx_global.in_memory_transaction = true;
 }
 
 static void whpx_transaction_commit(MemoryListener *listener)
 {
+    whpx_global.in_memory_transaction = false;
+    if (whpx_global.doorbells_dirty && whpx_global.doorbells_enabled) {
+        whpx_doorbells_set_enabled(true);
+    }
+    whpx_global.doorbells_dirty = false;
 }
 
 static void whpx_log_sync(MemoryListener *listener,
@@ -580,6 +591,304 @@ static void whpx_log_sync(MemoryListener *listener,
     memory_region_set_dirty(mr, 0, int128_get64(section->size));
 }
 
+typedef struct WhpxDoorbell {
+    EventNotifier *notifier;
+    uint64_t data;
+    unsigned size;
+    bool match_data;
+    WHV_NOTIFICATION_PORT_HANDLE port;
+    unsigned port_size;
+} WhpxDoorbell;
+
+static bool whpx_doorbells_compatible(const GArray *group)
+{
+    const WhpxDoorbell *first = &g_array_index(group, WhpxDoorbell, 0);
+
+    switch (first->size) {
+    case 0:
+        return !first->match_data && group->len == 1;
+    case 1:
+    case 2:
+    case 4:
+    case 8:
+        break;
+    default:
+        return false;
+    }
+
+    /* WHP allows multiple rules only for distinct values of one width. */
+    for (unsigned i = 0; i < group->len; i++) {
+        const WhpxDoorbell *rule = &g_array_index(group, WhpxDoorbell, i);
+
+        if (rule->size != first->size ||
+            (!rule->match_data && group->len > 1)) {
+            return false;
+        }
+        for (unsigned j = 0; j < i; j++) {
+            if (rule->data == g_array_index(group, WhpxDoorbell, j).data) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void whpx_doorbell_remove(hwaddr gpa, WhpxDoorbell *rule)
+{
+    HRESULT hr;
+
+    if (!rule->port) {
+        return;
+    }
+
+    hr = whp_dispatch.WHvDeleteNotificationPort(whpx_global.partition,
+                                               rule->port);
+    if (FAILED(hr)) {
+        error_report("WHPX: Failed to delete doorbell at GPA 0x%" HWADDR_PRIx
+                     ", hr=%08lx", gpa, hr);
+        abort();
+    }
+    rule->port = NULL;
+}
+
+static bool whpx_doorbell_mapped(hwaddr gpa, unsigned size)
+{
+    MemoryRegionSection mapping =
+        memory_region_find(address_space_memory.root, gpa, size);
+    bool mapped = mapping.mr && !mapping.readonly &&
+                  !memory_region_is_ram(mapping.mr) &&
+                  !memory_region_is_romd(mapping.mr) &&
+                  int128_get64(mapping.size) == size;
+
+    memory_region_unref(mapping.mr);
+    return mapped;
+}
+
+static bool whpx_doorbell_wildcard_fits(hwaddr gpa, unsigned size)
+{
+    uint64_t page_size = qemu_real_host_page_size();
+    GHashTableIter iter;
+    gpointer key, value;
+
+    if (page_size - gpa % page_size < size ||
+        !whpx_doorbell_mapped(gpa, size)) {
+        return false;
+    }
+
+    g_hash_table_iter_init(&iter, whpx_global.doorbells);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        hwaddr other_gpa = *(hwaddr *)key;
+        const GArray *other_group = value;
+
+        if (other_gpa >= gpa) {
+            if (other_gpa != gpa && other_gpa - gpa < size) {
+                return false;
+            }
+            continue;
+        }
+        for (unsigned i = 0; i < other_group->len; i++) {
+            const WhpxDoorbell *other =
+                &g_array_index(other_group, WhpxDoorbell, i);
+
+            if (gpa - other_gpa < other->size) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void whpx_doorbells_invalidate_section(MemoryRegionSection *section)
+{
+    hwaddr sec_start = section->offset_within_address_space;
+    uint64_t sec_size = int128_gethi(section->size) ?
+                        UINT64_MAX : int128_getlo(section->size);
+    GHashTableIter iter;
+    gpointer key, value;
+
+    if (!whpx_global.doorbells || !g_hash_table_size(whpx_global.doorbells)) {
+        return;
+    }
+
+    whpx_global.doorbells_dirty = true;
+    if (!sec_size) {
+        return;
+    }
+
+    g_hash_table_iter_init(&iter, whpx_global.doorbells);
+    while (g_hash_table_iter_next(&iter, &key, &value)) {
+        hwaddr gpa = *(hwaddr *)key;
+        GArray *group = value;
+
+        for (unsigned i = 0; i < group->len; i++) {
+            WhpxDoorbell *rule = &g_array_index(group, WhpxDoorbell, i);
+            unsigned span = rule->port_size ? rule->port_size :
+                            MAX(rule->size, 2);
+
+            if ((gpa >= sec_start && gpa - sec_start < sec_size) ||
+                (sec_start > gpa && sec_start - gpa < span)) {
+                whpx_doorbell_remove(gpa, rule);
+            }
+        }
+    }
+}
+
+static void whpx_doorbells_update(hwaddr gpa, GArray *group)
+{
+    unsigned size = g_array_index(group, WhpxDoorbell, 0).size;
+    bool enable = whpx_global.doorbells_enabled &&
+                  whpx_doorbells_compatible(group);
+
+    if (enable && size) {
+        enable = whpx_doorbell_mapped(gpa, size);
+    } else if (enable) {
+        /*
+         * Narrow wildcard subscriptions to 2 bytes (modern VirtIO notify) so
+         * wider writes spanning adjacent queues always fall back to emulation.
+         */
+        size = 2;
+        enable = whpx_doorbell_wildcard_fits(gpa, size);
+    }
+
+    for (unsigned i = 0; i < group->len; i++) {
+        WhpxDoorbell *rule = &g_array_index(group, WhpxDoorbell, i);
+        WHV_NOTIFICATION_PORT_PARAMETERS params = {
+            .NotificationPortType = WHvNotificationPortTypeDoorbell,
+            .Doorbell = {
+                .GuestAddress = gpa,
+                .Length = size,
+                .Value = rule->match_data ? rule->data : 0,
+                .MatchOnLength = size != 0,
+                .MatchOnValue = rule->match_data,
+            },
+        };
+        WHV_NOTIFICATION_PORT_HANDLE port;
+        HRESULT hr;
+
+        if (!enable || rule->port_size != size) {
+            whpx_doorbell_remove(gpa, rule);
+        }
+        if (!enable || rule->port) {
+            continue;
+        }
+        hr = whp_dispatch.WHvCreateNotificationPort(
+            whpx_global.partition, &params,
+            event_notifier_get_handle(rule->notifier), &port);
+        if (FAILED(hr)) {
+            warn_report("WHPX: Failed to create doorbell at GPA 0x%"
+                        HWADDR_PRIx ", hr=%08lx", gpa, hr);
+            continue;
+        }
+        rule->port = port;
+        rule->port_size = size;
+    }
+}
+
+static void whpx_doorbells_update_nearby(hwaddr gpa, unsigned size)
+{
+    GHashTable *doorbells = whpx_global.doorbells;
+    /* A narrowed wildcard (2 bytes) starts at most one byte before overlap. */
+    hwaddr first = gpa - MIN(gpa, 1);
+    uint64_t count = gpa - first + MAX(size, 1);
+    GArray *group;
+
+    if (!whpx_global.doorbells_enabled) {
+        return;
+    }
+    if (whpx_global.in_memory_transaction) {
+        whpx_global.doorbells_dirty = true;
+        return;
+    }
+
+    for (uint64_t i = 0; i < count && i <= UINT64_MAX - first; i++) {
+        hwaddr neighbor = first + i;
+
+        if (neighbor == gpa) {
+            continue;
+        }
+        group = g_hash_table_lookup(doorbells, &neighbor);
+        if (group && !g_array_index(group, WhpxDoorbell, 0).size) {
+            whpx_doorbells_update(neighbor, group);
+        }
+    }
+
+    group = g_hash_table_lookup(doorbells, &gpa);
+    if (group) {
+        whpx_doorbells_update(gpa, group);
+    }
+}
+
+void whpx_doorbells_set_enabled(bool enabled)
+{
+    GHashTableIter iter;
+    gpointer gpa, group;
+
+    if (!whpx_global.doorbells) {
+        return;
+    }
+
+    assert(bql_locked());
+    whpx_global.doorbells_enabled = enabled;
+    g_hash_table_iter_init(&iter, whpx_global.doorbells);
+    while (g_hash_table_iter_next(&iter, &gpa, &group)) {
+        whpx_doorbells_update(*(hwaddr *)gpa, group);
+    }
+}
+
+static void whpx_eventfd_add(MemoryListener *listener,
+                            MemoryRegionSection *section, bool match_data,
+                            uint64_t data, EventNotifier *notifier)
+{
+    hwaddr gpa = section->offset_within_address_space;
+    GHashTable *doorbells = whpx_global.doorbells;
+    GArray *group = g_hash_table_lookup(doorbells, &gpa);
+    WhpxDoorbell rule = {
+        .notifier = notifier,
+        .data = data,
+        .size = int128_get64(section->size),
+        .match_data = match_data,
+    };
+
+    if (!group) {
+        hwaddr *key = g_new(hwaddr, 1);
+
+        *key = gpa;
+        group = g_array_new(false, false, sizeof(WhpxDoorbell));
+        g_hash_table_insert(doorbells, key, group);
+    }
+    g_array_append_val(group, rule);
+    whpx_doorbells_update_nearby(gpa, rule.size);
+}
+
+static void whpx_eventfd_del(MemoryListener *listener,
+                            MemoryRegionSection *section, bool match_data,
+                            uint64_t data, EventNotifier *notifier)
+{
+    hwaddr gpa = section->offset_within_address_space;
+    unsigned size = int128_get64(section->size);
+    GHashTable *doorbells = whpx_global.doorbells;
+    GArray *group = g_hash_table_lookup(doorbells, &gpa);
+
+    assert(group);
+    for (unsigned i = 0; i < group->len; i++) {
+        WhpxDoorbell *rule = &g_array_index(group, WhpxDoorbell, i);
+
+        if (rule->notifier != notifier || rule->size != size ||
+            rule->match_data != match_data ||
+            (match_data && rule->data != data)) {
+            continue;
+        }
+        whpx_doorbell_remove(gpa, rule);
+        g_array_remove_index_fast(group, i);
+        if (!group->len) {
+            g_hash_table_remove(doorbells, &gpa);
+        }
+        whpx_doorbells_update_nearby(gpa, size);
+        return;
+    }
+    g_assert_not_reached();
+}
+
 static MemoryListener whpx_memory_listener = {
     .name = "whpx",
     .begin = whpx_transaction_begin,
@@ -592,6 +901,14 @@ static MemoryListener whpx_memory_listener = {
 
 void whpx_memory_init(void)
 {
+    if (whp_dispatch.WHvCreateNotificationPort &&
+        whp_dispatch.WHvDeleteNotificationPort) {
+        whpx_global.doorbells = g_hash_table_new_full(
+            g_int64_hash, g_int64_equal, g_free, (GDestroyNotify)g_array_unref);
+        whpx_global.doorbells_enabled = true;
+        whpx_memory_listener.eventfd_add = whpx_eventfd_add;
+        whpx_memory_listener.eventfd_del = whpx_eventfd_del;
+    }
     memory_listener_register(&whpx_memory_listener, &address_space_memory);
 }
 
