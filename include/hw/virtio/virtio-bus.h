@@ -28,6 +28,7 @@
 #include "hw/core/qdev.h"
 #include "hw/virtio/virtio.h"
 #include "qom/object.h"
+#include "qemu/atomic.h"
 
 #define TYPE_VIRTIO_BUS "virtio-bus"
 #define VIRTIO_QUEUE_SIZE_OVERRIDE "x-override-queue-size"
@@ -41,6 +42,14 @@ struct VirtioBusClass {
     /* This is what a VirtioBus must implement */
     BusClass parent;
     void (*notify)(DeviceState *d, uint16_t vector);
+    /* Optional IOThread delivery after publishing a queue's used ring. */
+    bool (*notify_queue_direct)(DeviceState *d, VirtIODevice *vdev,
+                               unsigned int n);
+    /*
+     * Disable direct delivery and publish vdev->broken under the transport
+     * lock without taking the BQL.
+     */
+    void (*msix_direct_disable)(DeviceState *d, VirtIODevice *vdev);
     void (*save_config)(DeviceState *d, QEMUFile *f);
     void (*save_queue)(DeviceState *d, int n, QEMUFile *f);
     void (*save_extra_state)(DeviceState *d, QEMUFile *f);
@@ -76,6 +85,7 @@ struct VirtioBusClass {
      */
     /* Returns true if the ioeventfd is enabled for the device. */
     bool (*ioeventfd_enabled)(DeviceState *d);
+    void (*ioeventfd_started)(DeviceState *d);
     /*
      * Assigns/deassigns the ioeventfd backing for the transport on
      * the device for queue number n. Returns an error value on
@@ -129,6 +139,12 @@ uint32_t virtio_bus_get_vdev_bad_features(VirtioBusState *bus);
 void virtio_bus_get_vdev_config(VirtioBusState *bus, uint8_t *config);
 /* Set config of the plugged device. */
 void virtio_bus_set_vdev_config(VirtioBusState *bus, uint8_t *config);
+
+static inline bool virtio_device_disabled_atomic(VirtIODevice *vdev)
+{
+    return unlikely(qatomic_read(&vdev->disabled) ||
+                    qatomic_read(&vdev->broken));
+}
 
 static inline VirtIODevice *virtio_bus_get_device(VirtioBusState *bus)
 {

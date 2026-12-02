@@ -21,6 +21,8 @@
 #include "standard-headers/linux/virtio_pci.h"
 #include "standard-headers/linux/virtio_ids.h"
 #include "hw/core/boards.h"
+#include "hw/i386/apic-msidef.h"
+#include "hw/virtio/virtio-blk.h"
 #include "hw/virtio/virtio.h"
 #include "migration/qemu-file-types.h"
 #include "hw/pci/pci.h"
@@ -36,6 +38,7 @@
 #include "hw/core/loader.h"
 #include "system/accel-irq.h"
 #include "system/kvm.h"
+#include "system/whpx.h"
 #include "hw/virtio/virtio-pci.h"
 #include "qemu/range.h"
 #include "hw/virtio/virtio-bus.h"
@@ -70,6 +73,186 @@ static inline VirtIOPCIProxy *to_virtio_pci_proxy_fast(DeviceState *d)
     return container_of(d, VirtIOPCIProxy, pci_dev.qdev);
 }
 
+struct VirtIOPCIMSIXRoute {
+    MSIMessage msg;
+    bool used;
+    bool masked;
+    bool direct_ok;
+    bool shadow_pending;
+};
+
+static bool virtio_pci_notify_queue_direct(DeviceState *d, VirtIODevice *vdev,
+                                           unsigned int n)
+{
+    VirtIOPCIProxy *proxy = to_virtio_pci_proxy_fast(d);
+    VirtIOPCIMSIXRoute *route;
+    uint16_t vector;
+
+    if (!whpx_irqchip_in_kernel()) {
+        return false;
+    }
+
+    QEMU_LOCK_GUARD(&proxy->msix_lock);
+    if (!proxy->msix_direct_active || n >= proxy->msix_direct_nvqs ||
+        virtio_device_disabled_atomic(vdev)) {
+        return false;
+    }
+    vector = proxy->msix_queue_vectors[n];
+    if (vector == VIRTIO_NO_VECTOR) {
+        return false;
+    }
+
+    route = &proxy->msix_routes[vector];
+    if (!route->used) {
+        return false;
+    }
+    if (route->masked) {
+        route->shadow_pending = true;
+        return true;
+    }
+    return route->direct_ok &&
+        whpx_send_msi_direct(route->msg.address, route->msg.data);
+}
+
+static void virtio_pci_msix_direct_disable(DeviceState *d, VirtIODevice *vdev)
+{
+    VirtIOPCIProxy *proxy = to_virtio_pci_proxy_fast(d);
+
+    QEMU_LOCK_GUARD(&proxy->msix_lock);
+    proxy->msix_direct_active = false;
+    qatomic_set(&vdev->broken, true);
+}
+
+/* BQL and msix_lock are held by the caller. */
+static void virtio_pci_msix_merge_pending(VirtIOPCIProxy *proxy,
+                                         unsigned int start, unsigned int end)
+{
+    for (unsigned int i = start; i < end; i++) {
+        if (proxy->msix_routes[i].shadow_pending) {
+            msix_set_pending(&proxy->pci_dev, i);
+            proxy->msix_routes[i].shadow_pending = false;
+        }
+    }
+}
+
+static void virtio_pci_msix_sync_pba(PCIDevice *dev, unsigned int start,
+                                     unsigned int end)
+{
+    VirtIOPCIProxy *proxy = to_virtio_pci_proxy(&dev->qdev);
+
+    QEMU_LOCK_GUARD(&proxy->msix_lock);
+    virtio_pci_msix_merge_pending(proxy, start, end);
+}
+
+static void virtio_pci_msix_revoke(VirtIOPCIProxy *proxy)
+{
+    if (!proxy->msix_routes) {
+        return;
+    }
+
+    QEMU_LOCK_GUARD(&proxy->msix_lock);
+    proxy->msix_direct_active = false;
+    virtio_pci_msix_merge_pending(proxy, 0, proxy->pci_dev.msix_entries_nr);
+}
+
+static void virtio_pci_msix_stop(VirtIOPCIProxy *proxy)
+{
+    virtio_pci_msix_revoke(proxy);
+    proxy->msix_direct_nvqs = 0;
+}
+
+static bool virtio_pci_whpx_msi_supported(MSIMessage msg)
+{
+    const uint64_t addr_fields = MSI_ADDR_DEST_ID_MASK |
+        (1U << MSI_ADDR_DEST_MODE_SHIFT) | (1U << MSI_ADDR_REDIRECTION_SHIFT);
+    const uint32_t delivery_mask =
+        MSI_DATA_DELIVERY_MODE_MASK << MSI_DATA_DELIVERY_MODE_SHIFT;
+    const uint32_t level = 1U << MSI_DATA_LEVEL_SHIFT;
+    const uint32_t trigger = 1U << MSI_DATA_TRIGGER_SHIFT;
+    const uint32_t data_fields = MSI_DATA_VECTOR_MASK | delivery_mask |
+        level | trigger;
+
+    /* WHvRequestInterrupt supports fixed/lowest priority and asserts level. */
+    return (msg.address & ~addr_fields) == 0xfee00000 &&
+        (msg.data & MSI_DATA_VECTOR_MASK) && !(msg.data & ~data_fields) &&
+        (msg.data & delivery_mask) <= (1U << MSI_DATA_DELIVERY_MODE_SHIFT) &&
+        ((msg.data & (trigger | level)) != trigger);
+}
+
+static void virtio_pci_msix_publish(VirtIOPCIProxy *proxy)
+{
+    PCIDevice *dev = &proxy->pci_dev;
+    VirtIODevice *vdev;
+    PCIBus *iommu_bus;
+
+    if (!proxy->msix_routes || proxy->msix_update_depth ||
+        !proxy->msix_direct_nvqs || !proxy->bus.ioeventfd_started ||
+        proxy->bus.ioeventfd_grabbed || dev->msix_vector_use_notifier ||
+        !proxy->msix_direct_trigger ||
+        dev->msi_trigger != proxy->msix_direct_trigger ||
+        dev->msix_prepare_message != proxy->msix_direct_prepare ||
+        !dev->is_master || !(dev->config[PCI_COMMAND] & PCI_COMMAND_MASTER) ||
+        !msix_enabled(dev)) {
+        return;
+    }
+
+    vdev = virtio_bus_get_device(&proxy->bus);
+    if (!vdev->vm_running) {
+        return;
+    }
+    pci_device_get_iommu_bus_devfn(dev, &iommu_bus, NULL, NULL);
+    if (iommu_bus ||
+        pci_device_iommu_address_space(dev) != &address_space_memory) {
+        return;
+    }
+
+    QEMU_LOCK_GUARD(&proxy->msix_lock);
+    if (virtio_device_disabled_atomic(vdev)) {
+        return;
+    }
+    for (unsigned int i = 0; i < proxy->msix_direct_nvqs; i++) {
+        unsigned int vector = virtio_queue_vector(vdev, i);
+
+        proxy->msix_queue_vectors[i] = vector < dev->msix_entries_nr ?
+            vector : VIRTIO_NO_VECTOR;
+    }
+    for (unsigned int i = 0; i < dev->msix_entries_nr; i++) {
+        VirtIOPCIMSIXRoute *route = &proxy->msix_routes[i];
+
+        route->used = dev->msix_entry_used[i] != 0;
+        route->masked = msix_is_masked(dev, i);
+        route->msg = msix_get_message(dev, i);
+        route->direct_ok = virtio_pci_whpx_msi_supported(route->msg);
+    }
+    proxy->msix_direct_active = true;
+}
+
+static void virtio_pci_msix_route_update(PCIDevice *dev, bool begin)
+{
+    VirtIOPCIProxy *proxy = to_virtio_pci_proxy(&dev->qdev);
+
+    if (!proxy->msix_routes) {
+        return;
+    }
+
+    /*
+     * Config writes can re-enter through FLR and the PCI config window.
+     * Keep the routes disabled until the outermost update finishes.
+     */
+    if (begin) {
+        if (proxy->msix_update_depth++ == 0) {
+            virtio_pci_msix_revoke(proxy);
+        }
+    } else if (--proxy->msix_update_depth == 0) {
+        virtio_pci_msix_publish(proxy);
+    }
+}
+
+static void virtio_pci_ioeventfd_started(DeviceState *d)
+{
+    virtio_pci_msix_publish(to_virtio_pci_proxy(d));
+}
+
 static void virtio_pci_notify(DeviceState *d, uint16_t vector)
 {
     VirtIOPCIProxy *proxy = to_virtio_pci_proxy_fast(d);
@@ -89,6 +272,7 @@ static void virtio_pci_save_config(DeviceState *d, QEMUFile *f)
     VirtIOPCIProxy *proxy = to_virtio_pci_proxy(d);
     VirtIODevice *vdev = virtio_bus_get_device(&proxy->bus);
 
+    virtio_pci_msix_stop(proxy);
     pci_device_save(&proxy->pci_dev, f);
     msix_save(&proxy->pci_dev, f);
     if (msix_present(&proxy->pci_dev))
@@ -225,6 +409,7 @@ static int virtio_pci_load_config(DeviceState *d, QEMUFile *f)
     uint16_t vector;
 
     int ret;
+    virtio_pci_msix_stop(proxy);
     ret = pci_device_load(&proxy->pci_dev, f);
     if (ret) {
         return ret;
@@ -416,11 +601,12 @@ static int virtio_pci_ioeventfd_assign(DeviceState *d, EventNotifier *notifier,
 
 static void virtio_pci_start_ioeventfd(VirtIOPCIProxy *proxy)
 {
-    virtio_bus_start_ioeventfd(&proxy->bus);
+    virtio_device_start_ioeventfd(virtio_bus_get_device(&proxy->bus));
 }
 
 static void virtio_pci_stop_ioeventfd(VirtIOPCIProxy *proxy)
 {
+    virtio_pci_msix_stop(proxy);
     virtio_bus_stop_ioeventfd(&proxy->bus);
 }
 
@@ -488,6 +674,7 @@ static void virtio_ioport_write(void *opaque, uint32_t addr, uint32_t val)
         }
         break;
     case VIRTIO_MSI_CONFIG_VECTOR:
+        virtio_pci_msix_route_update(&proxy->pci_dev, true);
         if (vdev->config_vector != VIRTIO_NO_VECTOR) {
             msix_vector_unuse(&proxy->pci_dev, vdev->config_vector);
         }
@@ -498,8 +685,10 @@ static void virtio_ioport_write(void *opaque, uint32_t addr, uint32_t val)
             val = VIRTIO_NO_VECTOR;
         }
         vdev->config_vector = val;
+        virtio_pci_msix_route_update(&proxy->pci_dev, false);
         break;
     case VIRTIO_MSI_QUEUE_VECTOR:
+        virtio_pci_msix_route_update(&proxy->pci_dev, true);
         vector = virtio_queue_vector(vdev, vdev->queue_sel);
         if (vector != VIRTIO_NO_VECTOR) {
             msix_vector_unuse(&proxy->pci_dev, vector);
@@ -511,6 +700,7 @@ static void virtio_ioport_write(void *opaque, uint32_t addr, uint32_t val)
             val = VIRTIO_NO_VECTOR;
         }
         virtio_queue_set_vector(vdev, vdev->queue_sel, val);
+        virtio_pci_msix_route_update(&proxy->pci_dev, false);
         break;
     default:
         qemu_log_mask(LOG_GUEST_ERROR,
@@ -798,6 +988,7 @@ static void virtio_write_config(PCIDevice *pci_dev, uint32_t address,
     VirtIODevice *vdev = virtio_bus_get_device(&proxy->bus);
     struct virtio_pci_cfg_cap *cfg;
 
+    virtio_pci_msix_route_update(pci_dev, true);
     pci_default_write_config(pci_dev, address, val, len);
 
     if (proxy->flags & VIRTIO_PCI_FLAG_INIT_FLR) {
@@ -809,12 +1000,14 @@ static void virtio_write_config(PCIDevice *pci_dev, uint32_t address,
     }
 
     if (range_covers_byte(address, len, PCI_COMMAND)) {
-        if (!(pci_dev->config[PCI_COMMAND] & PCI_COMMAND_MASTER)) {
-            virtio_set_disabled(vdev, true);
+        bool master = pci_dev->config[PCI_COMMAND] & PCI_COMMAND_MASTER;
+
+        if (vdev->use_disabled_flag) {
+            qatomic_set(&vdev->disabled, !master);
+        }
+        if (!master) {
             virtio_pci_stop_ioeventfd(proxy);
             virtio_set_status(vdev, vdev->status & ~VIRTIO_CONFIG_S_DRIVER_OK);
-        } else {
-            virtio_set_disabled(vdev, false);
         }
     }
 
@@ -834,6 +1027,7 @@ static void virtio_write_config(PCIDevice *pci_dev, uint32_t address,
             virtio_address_space_write(proxy, off, cfg->pci_cfg_data, caplen);
         }
     }
+    virtio_pci_msix_route_update(pci_dev, false);
 }
 
 static uint32_t virtio_read_config(PCIDevice *pci_dev,
@@ -1262,6 +1456,9 @@ static int virtio_pci_set_guest_notifiers(DeviceState *d, int nvqs, bool assign)
     }
     assert(assign || nvqs == proxy->nvqs_with_notifiers);
 
+    if (!assign) {
+        virtio_pci_msix_stop(proxy);
+    }
     proxy->nvqs_with_notifiers = nvqs;
 
     /* Must unset vector notifier while guest notifier is still assigned */
@@ -1318,6 +1515,9 @@ static int virtio_pci_set_guest_notifiers(DeviceState *d, int nvqs, bool assign)
         }
     }
 
+    if (assign && !with_irqfd && proxy->msix_routes) {
+        proxy->msix_direct_nvqs = n;
+    }
     return 0;
 
 notifiers_error:
@@ -1638,6 +1838,7 @@ static void virtio_pci_common_write(void *opaque, hwaddr addr,
         }
         break;
     case VIRTIO_PCI_COMMON_MSIX:
+        virtio_pci_msix_route_update(&proxy->pci_dev, true);
         if (vdev->config_vector != VIRTIO_NO_VECTOR) {
             msix_vector_unuse(&proxy->pci_dev, vdev->config_vector);
         }
@@ -1649,6 +1850,7 @@ static void virtio_pci_common_write(void *opaque, hwaddr addr,
         }
         virtio_pci_set_vector(vdev, proxy, VIRTIO_CONFIG_IRQ_IDX,
                               vdev->config_vector, val);
+        virtio_pci_msix_route_update(&proxy->pci_dev, false);
         break;
     case VIRTIO_PCI_COMMON_STATUS:
         if (!(val & VIRTIO_CONFIG_S_DRIVER_OK)) {
@@ -1678,6 +1880,7 @@ static void virtio_pci_common_write(void *opaque, hwaddr addr,
         virtio_init_region_cache(vdev, vdev->queue_sel);
         break;
     case VIRTIO_PCI_COMMON_Q_MSIX:
+        virtio_pci_msix_route_update(&proxy->pci_dev, true);
         vector = virtio_queue_vector(vdev, vdev->queue_sel);
         if (vector != VIRTIO_NO_VECTOR) {
             msix_vector_unuse(&proxy->pci_dev, vector);
@@ -1689,6 +1892,7 @@ static void virtio_pci_common_write(void *opaque, hwaddr addr,
             val = VIRTIO_NO_VECTOR;
         }
         virtio_pci_set_vector(vdev, proxy, vdev->queue_sel, vector, val);
+        virtio_pci_msix_route_update(&proxy->pci_dev, false);
         break;
     case VIRTIO_PCI_COMMON_Q_ENABLE:
         if (val == 1) {
@@ -1735,12 +1939,14 @@ static void virtio_pci_common_write(void *opaque, hwaddr addr,
         break;
     case VIRTIO_PCI_COMMON_Q_RESET:
         if (val == 1) {
+            virtio_pci_msix_route_update(&proxy->pci_dev, true);
             proxy->vqs[vdev->queue_sel].reset = 1;
 
             virtio_queue_reset(vdev, vdev->queue_sel);
 
             proxy->vqs[vdev->queue_sel].reset = 0;
             proxy->vqs[vdev->queue_sel].enabled = 0;
+            virtio_pci_msix_route_update(&proxy->pci_dev, false);
         }
         break;
     default:
@@ -2147,6 +2353,18 @@ static void virtio_pci_device_plugged(DeviceState *d, Error **errp)
         }
     }
 
+    if (whpx_irqchip_in_kernel() && msix_present(&proxy->pci_dev) &&
+        object_dynamic_cast(OBJECT(vdev), TYPE_VIRTIO_BLK)) {
+        PCIDevice *dev = &proxy->pci_dev;
+        int nvqs = virtio_get_num_queues(vdev);
+
+        proxy->msix_routes = g_new0(VirtIOPCIMSIXRoute, dev->msix_entries_nr);
+        proxy->msix_queue_vectors = g_new(uint16_t, nvqs);
+        proxy->msix_direct_prepare = dev->msix_prepare_message;
+        dev->msix_route_update = virtio_pci_msix_route_update;
+        dev->msix_pba_sync = virtio_pci_msix_sync_pba;
+    }
+
     proxy->pci_dev.config_write = virtio_write_config;
     proxy->pci_dev.config_read = virtio_read_config;
 
@@ -2334,8 +2552,13 @@ static void virtio_pci_exit(PCIDevice *pci_dev)
                      !pci_bus_is_root(pci_get_bus(pci_dev));
     bool modern_pio = proxy->flags & VIRTIO_PCI_FLAG_MODERN_PIO_NOTIFY;
 
+    virtio_pci_msix_stop(proxy);
     pcie_sriov_pf_exit(&proxy->pci_dev);
+    pci_dev->msix_route_update = NULL;
+    pci_dev->msix_pba_sync = NULL;
     msix_uninit_exclusive_bar(pci_dev);
+    g_clear_pointer(&proxy->msix_routes, g_free);
+    g_clear_pointer(&proxy->msix_queue_vectors, g_free);
     if (proxy->flags & VIRTIO_PCI_FLAG_AER && pcie_port &&
         pci_is_express(pci_dev)) {
         pcie_aer_exit(pci_dev);
@@ -2352,6 +2575,7 @@ static void virtio_pci_reset(DeviceState *qdev)
     VirtioBusState *bus = VIRTIO_BUS(&proxy->bus);
     int i;
 
+    virtio_pci_msix_stop(proxy);
     virtio_bus_reset(bus);
     msix_unuse_all_vectors(&proxy->pci_dev);
 
@@ -2435,6 +2659,21 @@ static void virtio_pci_dc_realize(DeviceState *qdev, Error **errp)
     }
 
     vpciklass->parent_dc_realize(qdev, errp);
+    proxy->msix_direct_trigger = pci_dev->msi_trigger;
+}
+
+static void virtio_pci_instance_init(Object *obj)
+{
+    VirtIOPCIProxy *proxy = VIRTIO_PCI(obj);
+
+    qemu_mutex_init(&proxy->msix_lock);
+}
+
+static void virtio_pci_instance_finalize(Object *obj)
+{
+    VirtIOPCIProxy *proxy = VIRTIO_PCI(obj);
+
+    qemu_mutex_destroy(&proxy->msix_lock);
 }
 
 static int virtio_pci_sync_config(DeviceState *dev, Error **errp)
@@ -2468,6 +2707,8 @@ static const TypeInfo virtio_pci_info = {
     .name          = TYPE_VIRTIO_PCI,
     .parent        = TYPE_PCI_DEVICE,
     .instance_size = sizeof(VirtIOPCIProxy),
+    .instance_init = virtio_pci_instance_init,
+    .instance_finalize = virtio_pci_instance_finalize,
     .class_init    = virtio_pci_class_init,
     .class_size    = sizeof(VirtioPCIClass),
     .abstract      = true,
@@ -2638,6 +2879,8 @@ static void virtio_pci_bus_class_init(ObjectClass *klass, const void *data)
     VirtioBusClass *k = VIRTIO_BUS_CLASS(klass);
     bus_class->max_dev = 1;
     k->notify = virtio_pci_notify;
+    k->notify_queue_direct = virtio_pci_notify_queue_direct;
+    k->msix_direct_disable = virtio_pci_msix_direct_disable;
     k->save_config = virtio_pci_save_config;
     k->load_config = virtio_pci_load_config;
     k->save_queue = virtio_pci_save_queue;
@@ -2654,6 +2897,7 @@ static void virtio_pci_bus_class_init(ObjectClass *klass, const void *data)
     k->device_unplugged = virtio_pci_device_unplugged;
     k->query_nvectors = virtio_pci_query_nvectors;
     k->ioeventfd_enabled = virtio_pci_ioeventfd_enabled;
+    k->ioeventfd_started = virtio_pci_ioeventfd_started;
     k->ioeventfd_assign = virtio_pci_ioeventfd_assign;
     k->get_dma_as = virtio_pci_get_dma_as;
     k->iommu_enabled = virtio_pci_iommu_enabled;

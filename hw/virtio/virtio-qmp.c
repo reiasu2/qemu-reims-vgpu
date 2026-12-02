@@ -743,8 +743,8 @@ VirtioStatus *qmp_x_query_virtio_status(const char *path, Error **errp)
     status->isr = vdev->isr;
     status->queue_sel = vdev->queue_sel;
     status->vm_running = vdev->vm_running;
-    status->broken = vdev->broken;
-    status->disabled = vdev->disabled;
+    status->broken = qatomic_read(&vdev->broken);
+    status->disabled = qatomic_read(&vdev->disabled);
     status->use_started = vdev->use_started;
     status->started = vdev->started;
     status->start_on_kick = vdev->start_on_kick;

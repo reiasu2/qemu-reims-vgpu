@@ -574,6 +574,10 @@ static void pci_do_device_reset(PCIDevice *dev)
         return;
     }
 
+    if (dev->msix_route_update) {
+        dev->msix_route_update(dev, true);
+    }
+
     pci_device_deassert_intx(dev);
     assert(dev->irq_state == 0);
 
@@ -600,6 +604,9 @@ static void pci_do_device_reset(PCIDevice *dev)
     msi_reset(dev);
     msix_reset(dev);
     pcie_sriov_pf_reset(dev);
+    if (dev->msix_route_update) {
+        dev->msix_route_update(dev, false);
+    }
 }
 
 /*
@@ -3473,12 +3480,18 @@ void pci_set_enabled(PCIDevice *d, bool state)
         return;
     }
 
+    if (d->msix_route_update) {
+        d->msix_route_update(d, true);
+    }
     d->enabled = state;
     pci_update_mappings(d);
     pci_set_master(d, (pci_get_word(d->config + PCI_COMMAND)
                       & PCI_COMMAND_MASTER) && d->enabled);
     if (qdev_is_realized(&d->qdev)) {
         pci_device_reset(d);
+    }
+    if (d->msix_route_update) {
+        d->msix_route_update(d, false);
     }
 }
 

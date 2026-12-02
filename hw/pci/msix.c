@@ -155,6 +155,9 @@ void msix_set_mask(PCIDevice *dev, int vector, bool mask)
 
     offset = vector * PCI_MSIX_ENTRY_SIZE + PCI_MSIX_ENTRY_VECTOR_CTRL;
 
+    if (dev->msix_route_update) {
+        dev->msix_route_update(dev, true);
+    }
     was_masked = msix_is_masked(dev, vector);
 
     if (mask) {
@@ -164,6 +167,9 @@ void msix_set_mask(PCIDevice *dev, int vector, bool mask)
     }
 
     msix_handle_mask_update(dev, vector, was_masked);
+    if (dev->msix_route_update) {
+        dev->msix_route_update(dev, false);
+    }
 }
 
 static bool msix_masked(PCIDevice *dev)
@@ -227,9 +233,15 @@ static void msix_table_mmio_write(void *opaque, hwaddr addr,
 
     assert(addr + size <= dev->msix_entries_nr * PCI_MSIX_ENTRY_SIZE);
 
+    if (dev->msix_route_update) {
+        dev->msix_route_update(dev, true);
+    }
     was_masked = msix_is_masked(dev, vector);
     pci_set_long(dev->msix_table + addr, val);
     msix_handle_mask_update(dev, vector, was_masked);
+    if (dev->msix_route_update) {
+        dev->msix_route_update(dev, false);
+    }
 }
 
 static const MemoryRegionOps msix_table_mmio_ops = {
@@ -249,10 +261,16 @@ static uint64_t msix_pba_mmio_read(void *opaque, hwaddr addr,
                                    unsigned size)
 {
     PCIDevice *dev = opaque;
-    if (dev->msix_vector_poll_notifier) {
+    if (dev->msix_pba_sync || dev->msix_vector_poll_notifier) {
         unsigned vector_start = addr * 8;
         unsigned vector_end = MIN((addr + size) * 8, dev->msix_entries_nr);
-        dev->msix_vector_poll_notifier(dev, vector_start, vector_end);
+
+        if (dev->msix_vector_poll_notifier) {
+            dev->msix_vector_poll_notifier(dev, vector_start, vector_end);
+        }
+        if (dev->msix_pba_sync) {
+            dev->msix_pba_sync(dev, vector_start, vector_end);
+        }
     }
 
     return pci_get_long(dev->msix_pba + addr);
@@ -562,12 +580,18 @@ void msix_reset(PCIDevice *dev)
     if (!msix_present(dev)) {
         return;
     }
+    if (dev->msix_route_update) {
+        dev->msix_route_update(dev, true);
+    }
     msix_clear_all_vectors(dev);
     dev->config[dev->msix_cap + MSIX_CONTROL_OFFSET] &=
             ~dev->wmask[dev->msix_cap + MSIX_CONTROL_OFFSET];
     memset(dev->msix_table, 0, dev->msix_entries_nr * PCI_MSIX_ENTRY_SIZE);
     memset(dev->msix_pba, 0, QEMU_ALIGN_UP(dev->msix_entries_nr, 64) / 8);
     msix_mask_all(dev, dev->msix_entries_nr);
+    if (dev->msix_route_update) {
+        dev->msix_route_update(dev, false);
+    }
 }
 
 /* PCI spec suggests that devices make it possible for software to configure

@@ -141,6 +141,10 @@ struct PCIDevice {
     unsigned *msix_entry_used;
     /* MSIX function mask set or MSIX disabled */
     bool msix_function_masked;
+
+    /* Optional host-side route and pending-bit synchronization under BQL. */
+    void (*msix_route_update)(PCIDevice *dev, bool begin);
+    void (*msix_pba_sync)(PCIDevice *dev, unsigned int start, unsigned int end);
     /* Version id needed for VMState */
     int32_t version_id;
 

@@ -721,7 +721,7 @@ static int virtio_queue_split_empty(VirtQueue *vq)
 {
     bool empty;
 
-    if (virtio_device_disabled(vq->vdev)) {
+    if (virtio_device_disabled_atomic(vq->vdev)) {
         return 1;
     }
 
@@ -744,7 +744,7 @@ static int virtio_queue_packed_empty_rcu(VirtQueue *vq)
     struct VRingPackedDesc desc;
     VRingMemoryRegionCaches *cache;
 
-    if (virtio_device_disabled(vq->vdev)) {
+    if (virtio_device_disabled_atomic(vq->vdev)) {
         return 1;
     }
 
@@ -809,7 +809,7 @@ static bool virtio_queue_packed_poll(VirtQueue *vq, unsigned shadow_idx)
 
 static bool virtio_queue_poll(VirtQueue *vq, unsigned shadow_idx)
 {
-    if (virtio_device_disabled(vq->vdev)) {
+    if (virtio_device_disabled_atomic(vq->vdev)) {
         return false;
     }
 
@@ -1056,7 +1056,7 @@ void virtqueue_fill(VirtQueue *vq, const VirtQueueElement *elem,
 
     virtqueue_unmap_sg(vq, elem, len);
 
-    if (virtio_device_disabled(vq->vdev)) {
+    if (virtio_device_disabled_atomic(vq->vdev)) {
         return;
     }
 
@@ -1190,7 +1190,7 @@ static void virtqueue_ordered_flush(VirtQueue *vq)
 
 void virtqueue_flush(VirtQueue *vq, unsigned int count)
 {
-    if (virtio_device_disabled(vq->vdev)) {
+    if (virtio_device_disabled_atomic(vq->vdev)) {
         vq->inuse -= count;
         return;
     }
@@ -2036,7 +2036,7 @@ err_undo_map:
 
 void *virtqueue_pop(VirtQueue *vq, size_t sz)
 {
-    if (virtio_device_disabled(vq->vdev)) {
+    if (virtio_device_disabled_atomic(vq->vdev)) {
         return NULL;
     }
 
@@ -2138,7 +2138,7 @@ unsigned int virtqueue_drop_all(VirtQueue *vq)
 {
     struct VirtIODevice *vdev = vq->vdev;
 
-    if (virtio_device_disabled(vq->vdev)) {
+    if (virtio_device_disabled_atomic(vq->vdev)) {
         return 0;
     }
 
@@ -2259,7 +2259,7 @@ static void virtio_notify_vector(VirtIODevice *vdev, uint16_t vector)
     BusState *qbus = qdev_get_parent_bus(DEVICE(vdev));
     VirtioBusClass *k = VIRTIO_BUS_GET_CLASS(qbus);
 
-    if (virtio_device_disabled(vdev)) {
+    if (virtio_device_disabled_atomic(vdev)) {
         return;
     }
 
@@ -2514,7 +2514,7 @@ static void virtio_queue_notify_vq(VirtQueue *vq)
     if (vq->vring.desc && vq->handle_output) {
         VirtIODevice *vdev = vq->vdev;
 
-        if (unlikely(vdev->broken)) {
+        if (unlikely(qatomic_read(&vdev->broken))) {
             return;
         }
 
@@ -2531,7 +2531,7 @@ void virtio_queue_notify(VirtIODevice *vdev, int n)
 {
     VirtQueue *vq = &vdev->vq[n];
 
-    if (unlikely(!vq->vring.desc || vdev->broken)) {
+    if (unlikely(!vq->vring.desc || qatomic_read(&vdev->broken))) {
         return;
     }
 
@@ -2716,9 +2716,20 @@ static void virtio_notify_irqfd_deferred_fn(void *opaque)
 {
     EventNotifier *notifier = opaque;
     VirtQueue *vq = container_of(notifier, VirtQueue, guest_notifier);
+    BusState *qbus = qdev_get_parent_bus(DEVICE(vq->vdev));
+    VirtioBusClass *k = VIRTIO_BUS_GET_CLASS(qbus);
 
     trace_virtio_notify_irqfd_deferred_fn(vq->vdev, vq);
+    if (k->notify_queue_direct && !virtio_device_disabled_atomic(vq->vdev) &&
+        k->notify_queue_direct(qbus->parent, vq->vdev, vq->queue_index)) {
+        return;
+    }
     event_notifier_set(notifier);
+}
+
+static void virtio_notify_config_deferred_fn(void *opaque)
+{
+    event_notifier_set(opaque);
 }
 
 static void virtio_irq(VirtQueue *vq)
@@ -2774,7 +2785,7 @@ void virtio_notify_config(VirtIODevice *vdev)
     vdev->generation++;
 
     if (qemu_in_iothread()) {
-        defer_call(virtio_notify_irqfd_deferred_fn, &vdev->config_notifier);
+        defer_call(virtio_notify_config_deferred_fn, &vdev->config_notifier);
     } else {
         virtio_notify_vector(vdev, vdev->config_vector);
     }
@@ -2832,7 +2843,7 @@ static bool virtio_broken_needed(void *opaque)
 {
     VirtIODevice *vdev = opaque;
 
-    return vdev->broken;
+    return qatomic_read(&vdev->broken);
 }
 
 static bool virtio_started_needed(void *opaque)
@@ -2846,7 +2857,7 @@ static bool virtio_disabled_needed(void *opaque)
 {
     VirtIODevice *vdev = opaque;
 
-    return vdev->disabled;
+    return qatomic_read(&vdev->disabled);
 }
 
 static const VMStateDescription vmstate_virtqueue = {
@@ -3456,12 +3467,12 @@ void virtio_reset(VirtIODevice *vdev)
 
     vdev->start_on_kick = false;
     vdev->started = false;
-    vdev->broken = false;
+    qatomic_set(&vdev->broken, false);
     virtio_features_clear(features);
     virtio_set_features_nocheck(vdev, features);
     vdev->queue_sel = 0;
     vdev->status = 0;
-    vdev->disabled = false;
+    qatomic_set(&vdev->disabled, false);
     qatomic_set(&vdev->isr, 0);
     vdev->config_vector = VIRTIO_NO_VECTOR;
     virtio_notify_vector(vdev, vdev->config_vector);
@@ -3794,7 +3805,7 @@ void virtio_init(VirtIODevice *vdev, uint16_t device_id, size_t config_size)
     vdev->config_vector = VIRTIO_NO_VECTOR;
     vdev->vq = g_new0(VirtQueue, VIRTIO_QUEUE_MAX);
     vdev->vm_running = runstate_is_running();
-    vdev->broken = false;
+    qatomic_set(&vdev->broken, false);
     for (i = 0; i < VIRTIO_QUEUE_MAX; i++) {
         vdev->vq[i].vector = VIRTIO_NO_VECTOR;
         vdev->vq[i].vdev = vdev;
@@ -4226,6 +4237,8 @@ void virtio_device_set_child_bus_name(VirtIODevice *vdev, char *bus_name)
 
 void G_GNUC_PRINTF(2, 3) virtio_error(VirtIODevice *vdev, const char *fmt, ...)
 {
+    BusState *qbus = qdev_get_parent_bus(DEVICE(vdev));
+    VirtioBusClass *k = VIRTIO_BUS_GET_CLASS(qbus);
     va_list ap;
 
     va_start(ap, fmt);
@@ -4237,7 +4250,11 @@ void G_GNUC_PRINTF(2, 3) virtio_error(VirtIODevice *vdev, const char *fmt, ...)
         virtio_notify_config(vdev);
     }
 
-    vdev->broken = true;
+    if (k->msix_direct_disable) {
+        k->msix_direct_disable(qbus->parent, vdev);
+    } else {
+        qatomic_set(&vdev->broken, true);
+    }
 }
 
 static void virtio_memory_listener_commit(MemoryListener *listener)
@@ -4420,8 +4437,14 @@ int virtio_device_start_ioeventfd(VirtIODevice *vdev)
 {
     BusState *qbus = qdev_get_parent_bus(DEVICE(vdev));
     VirtioBusState *vbus = VIRTIO_BUS(qbus);
+    VirtioBusClass *k = VIRTIO_BUS_GET_CLASS(qbus);
+    bool started = vbus->ioeventfd_started;
+    int ret = virtio_bus_start_ioeventfd(vbus);
 
-    return virtio_bus_start_ioeventfd(vbus);
+    if (!ret && !started && k->ioeventfd_started) {
+        k->ioeventfd_started(qbus->parent);
+    }
+    return ret;
 }
 
 static void virtio_device_stop_ioeventfd_impl(VirtIODevice *vdev)

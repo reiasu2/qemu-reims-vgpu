@@ -17,6 +17,7 @@
 
 #include "hw/pci/msi.h"
 #include "hw/virtio/virtio-bus.h"
+#include "qemu/thread.h"
 #include "qom/object.h"
 
 
@@ -112,6 +113,8 @@ typedef struct VirtIOPCIQueue {
   uint32_t used[2];
 } VirtIOPCIQueue;
 
+typedef struct VirtIOPCIMSIXRoute VirtIOPCIMSIXRoute;
+
 struct VirtIOPCIProxy {
     PCIDevice pci_dev;
     MemoryRegion bar;
@@ -150,6 +153,17 @@ struct VirtIOPCIProxy {
 
     VirtIOIRQFD *vector_irqfd;
     int nvqs_with_notifiers;
+
+    /* Host-only MSI-X routes. Lock order: BQL -> msix_lock -> WHPX MSI lock. */
+    QemuMutex msix_lock;
+    VirtIOPCIMSIXRoute *msix_routes;
+    uint16_t *msix_queue_vectors;
+    unsigned int msix_direct_nvqs;
+    unsigned int msix_update_depth;
+    bool msix_direct_active;
+    MSITriggerFunc *msix_direct_trigger;
+    MSIxPrepareMessageFunc *msix_direct_prepare;
+
     VirtioBusState bus;
 };
 
