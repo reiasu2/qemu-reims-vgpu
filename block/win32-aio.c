@@ -68,6 +68,7 @@ struct QEMUWin32AIOState {
 
 typedef struct Win32AioCoReq {
     OVERLAPPED ov;
+    HANDLE hfile;
     Coroutine *co;
     AioContext *req_ctx;
     DWORD win32_err;
@@ -146,34 +147,46 @@ static void win32_aio_bounce_free(QEMUWin32AIOState *aio, void *buf, int bucket)
 static void *win32_aio_waiter(void *opaque)
 {
     QEMUWin32AIOState *s = opaque;
+    OVERLAPPED_ENTRY entries[32];
+    bool stop = false;
 
-    for (;;) {
-        DWORD count = 0;
-        ULONG_PTR key;
-        OVERLAPPED *ov;
-        Win32AioCoReq *req;
-        AioContext *ctx;
-        Coroutine *co;
-        BOOL ok = GetQueuedCompletionStatus(s->hIOCP, &count, &key, &ov,
-                                            INFINITE);
-        DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+    while (!stop) {
+        ULONG removed;
 
-        if (!ov) {
-            if (!ok) {
-                error_report("GetQueuedCompletionStatus failed: %lu", err);
-                abort();
-            }
-            assert(key == WIN32_AIO_KEY_STOP);
-            break;
+        if (!GetQueuedCompletionStatusEx(s->hIOCP, entries, ARRAY_SIZE(entries),
+                                         &removed, INFINITE, FALSE)) {
+            error_report("GetQueuedCompletionStatusEx failed: %lu",
+                         GetLastError());
+            abort();
         }
 
-        assert(key == WIN32_AIO_KEY_IO);
-        req = container_of(ov, Win32AioCoReq, ov);
-        ctx = req->req_ctx;
-        co = req->co;
-        req->win32_err = err;
-        req->transferred = err == ERROR_HANDLE_EOF ? 0 : count;
-        aio_co_schedule(ctx, co);
+        for (ULONG i = 0; i < removed; i++) {
+            OVERLAPPED_ENTRY *entry = &entries[i];
+            OVERLAPPED *ov = entry->lpOverlapped;
+            DWORD count = entry->dwNumberOfBytesTransferred;
+            DWORD err = ERROR_SUCCESS;
+            Win32AioCoReq *req;
+            AioContext *ctx;
+            Coroutine *co;
+
+            if (entry->lpCompletionKey == WIN32_AIO_KEY_STOP) {
+                assert(!ov);
+                stop = true;
+                continue;
+            }
+
+            assert(entry->lpCompletionKey == WIN32_AIO_KEY_IO && ov);
+            req = container_of(ov, Win32AioCoReq, ov);
+            if (ov->Internal &&
+                !GetOverlappedResult(req->hfile, &req->ov, &count, FALSE)) {
+                err = GetLastError();
+            }
+            ctx = req->req_ctx;
+            co = req->co;
+            req->win32_err = err;
+            req->transferred = err == ERROR_HANDLE_EOF ? 0 : count;
+            aio_co_schedule(ctx, co);
+        }
     }
     return NULL;
 }
@@ -227,6 +240,7 @@ int coroutine_fn win32_aio_co_submit(BlockDriverState *bs,
             .OffsetHigh = (DWORD)(offset >> 32),
             .hEvent = NULL,
         },
+        .hfile = hfile,
         .co = qemu_coroutine_self(),
         .req_ctx = qemu_get_current_aio_context(),
     };
