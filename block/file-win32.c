@@ -227,6 +227,15 @@ static int set_sparse(int fd)
                                  NULL, 0, NULL, 0, &returned, NULL);
 }
 
+static void raw_drain_begin(BlockDriverState *bs)
+{
+    BDRVRawState *s = bs->opaque;
+
+    if (s->aio) {
+        win32_aio_flush(s->aio);
+    }
+}
+
 static void raw_detach_aio_context(BlockDriverState *bs)
 {
     BDRVRawState *s = bs->opaque;
@@ -933,6 +942,7 @@ BlockDriver bdrv_file = {
     .bdrv_co_pwritev         = raw_co_pwritev,
     .bdrv_co_flush_to_disk   = raw_co_flush_to_disk,
 
+    .bdrv_drain_begin = raw_drain_begin,
     .bdrv_detach_aio_context = raw_detach_aio_context,
     .bdrv_attach_aio_context = raw_attach_aio_context,
 

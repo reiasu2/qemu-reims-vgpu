@@ -91,6 +91,7 @@ static inline bool luring_has_fua(void)
 typedef struct QEMUWin32AIOState QEMUWin32AIOState;
 QEMUWin32AIOState *win32_aio_init(void);
 void win32_aio_cleanup(QEMUWin32AIOState *aio);
+void win32_aio_flush(QEMUWin32AIOState *aio);
 int win32_aio_attach(QEMUWin32AIOState *aio, HANDLE hfile);
 int coroutine_fn win32_aio_co_submit(BlockDriverState *bs,
         QEMUWin32AIOState *aio, HANDLE hfile,
