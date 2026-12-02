@@ -21,7 +21,7 @@
 
 #define TYPE_IOTHREAD "iothread"
 
-#ifdef CONFIG_POSIX
+#if defined(CONFIG_POSIX) || defined(CONFIG_WIN32)
 /*
  * Benchmark results from 2016 on NVMe SSD drives show max polling times around
  * 16-32 microseconds yield IOPS improvements for both iodepth=1 and iodepth=32
