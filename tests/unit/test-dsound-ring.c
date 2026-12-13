@@ -56,6 +56,59 @@ static void test_filled_after(void)
 }
 
 /*
+ * A play cursor that stays put across short polls trips after
+ * DSOUND_STALL_MIN_NS, while slow startup that eventually advances, zero-delta
+ * reads, wrap-length gaps, backward clock steps, and single delayed reads on
+ * large buffers do not.
+ */
+static void test_play_stalled(void)
+{
+    const int64_t turn = 185760000;
+    const int64_t ms = 1000000;
+    int64_t stall_ns = 0;
+    int i;
+
+    /* Slow startup (400 ms) that starts advancing does not trip. */
+    for (i = 0; i < 40; i++) {
+        g_assert_false(dsound_play_stalled(&stall_ns, 0, 10 * ms, turn));
+    }
+    g_assert_cmpint(stall_ns, ==, 400 * ms);
+    g_assert_false(dsound_play_stalled(&stall_ns, 1764, 10 * ms, turn));
+    g_assert_cmpint(stall_ns, ==, 0);
+
+    /* Frozen cursor across 10 ms polls trips at 1000 ms. */
+    for (i = 0; i < 99; i++) {
+        g_assert_false(dsound_play_stalled(&stall_ns, 0, 10 * ms, turn));
+    }
+    g_assert_cmpint(stall_ns, ==, 990 * ms);
+    /* Same-timestamp repeat polls neither advance nor reset the stall timer. */
+    g_assert_false(dsound_play_stalled(&stall_ns, 0, 0, turn));
+    g_assert_cmpint(stall_ns, ==, 990 * ms);
+    g_assert_true(dsound_play_stalled(&stall_ns, 0, 10 * ms, turn));
+    g_assert_cmpint(stall_ns, ==, DSOUND_STALL_MIN_NS);
+
+    /* A wrap-length poll gap or backward clock step resets stall tracking. */
+    stall_ns = 500 * ms;
+    g_assert_false(dsound_play_stalled(&stall_ns, 0, turn / 4 * 3, turn));
+    g_assert_cmpint(stall_ns, ==, 0);
+
+    stall_ns = 500 * ms;
+    g_assert_false(dsound_play_stalled(&stall_ns, 0, -1, turn));
+    g_assert_cmpint(stall_ns, ==, 0);
+
+    /*
+     * Large buffer (> 1 s): threshold scales to buffer_ns so one read
+     * cannot trip.
+     */
+    g_assert_false(dsound_play_stalled(&stall_ns, 0, 1200 * ms, 2000 * ms));
+    g_assert_cmpint(stall_ns, ==, 1200 * ms);
+    g_assert_false(dsound_play_stalled(&stall_ns, 0, 790 * ms, 2000 * ms));
+    g_assert_cmpint(stall_ns, ==, 1990 * ms);
+    g_assert_true(dsound_play_stalled(&stall_ns, 0, 10 * ms, 2000 * ms));
+    g_assert_cmpint(stall_ns, ==, 2000 * ms);
+}
+
+/*
  * A voice under its trim, as a Windows host plays an x86-64 macOS guest's
  * sound: the guest posts 4096 frames of 48 kHz (85.33 ms) at a time, each
  * post on its 41.67 ms grid, and the voice's 44100 Hz DirectSound buffer
@@ -233,6 +286,7 @@ int main(int argc, char **argv)
     g_test_add_func("/dsound-ring/reserve", test_reserve);
     g_test_add_func("/dsound-ring/cursor_frames", test_cursor_frames);
     g_test_add_func("/dsound-ring/filled_after", test_filled_after);
+    g_test_add_func("/dsound-ring/play_stalled", test_play_stalled);
     g_test_add_func("/dsound-ring/trim_level", test_trim_level);
     g_test_add_func("/dsound-ring/trim_drift", test_trim_drift);
     g_test_add_func("/dsound-ring/trim_slope", test_trim_slope);

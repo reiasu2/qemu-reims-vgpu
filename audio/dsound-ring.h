@@ -65,6 +65,37 @@ static inline size_t dsound_filled_after(size_t filled, size_t played,
 }
 
 /*
+ * How long the play cursor may stay put across consecutive reads before the
+ * playback endpoint counts as stalled: at least one second and one full turn
+ * of the buffer, so a single delayed read below the wrap threshold cannot
+ * trip it and slow device startup (such as Bluetooth A2DP) is not cut short.
+ */
+#define DSOUND_STALL_MIN_NS 1000000000LL
+
+/*
+ * Track how long the play cursor has not advanced across reads whose gaps are
+ * short enough that the cursor could not have wrapped a full turn of the
+ * buffer (@buffer_ns). Returns true once the accumulated stall reaches the
+ * threshold.
+ */
+static inline bool dsound_play_stalled(int64_t *stall_ns, size_t played,
+                                       int64_t since_ns, int64_t buffer_ns)
+{
+    int64_t limit_ns = MAX(buffer_ns, DSOUND_STALL_MIN_NS);
+
+    if (played > 0 || since_ns < 0 || since_ns >= buffer_ns / 4 * 3) {
+        *stall_ns = 0;
+        return false;
+    }
+    if (*stall_ns >= limit_ns - since_ns) {
+        *stall_ns = limit_ns;
+        return true;
+    }
+    *stall_ns += since_ns;
+    return false;
+}
+
+/*
  * The trim of a playback voice's rate.
  *
  * Placed DSOUND_RESERVE_US past the write cursor, a voice holds more audio

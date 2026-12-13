@@ -127,9 +127,12 @@ typedef struct {
     /* The bytes from the play cursor, at play_pos, to the write position. */
     size_t filled;
     DWORD play_pos;
-    /* When play_pos was read, and the buffer's length, in nanoseconds. */
+    /* When play_pos was read, the buffer's length, and stalled time, in ns. */
     int64_t play_ns;
     int64_t buffer_ns;
+    int64_t stall_ns;
+    /* Whether play_pos has advanced since playback started. */
+    bool progressed;
     /* Whether audio was written since the write position was placed. */
     bool primed;
     /* The times the audio written ran out before the write cursor. */
@@ -378,6 +381,8 @@ static HRESULT dsound_start_out(DSoundVoiceOut *ds)
         return hr;
     }
     ds->first_time = true;
+    ds->progressed = false;
+    ds->stall_ns = 0;
     ds->filled = ds->hw.size_emul;
     return IDirectSoundBuffer_Play(ds->dsound_buffer, 0, 0, DSBPLAY_LOOPING);
 }
@@ -439,7 +444,18 @@ static HRESULT dsound_update_out(HWVoiceOut *hw, int64_t now)
     size_t bpf = hw->info.bytes_per_frame;
     size_t played, lead;
     HRESULT hr;
-    DWORD ppos, wpos;
+    DWORD status, ppos, wpos;
+
+    hr = IDirectSoundBuffer_GetStatus(dsb, &status);
+    if (FAILED(hr)) {
+        return hr;
+    }
+    if (status & DSBSTATUS_BUFFERLOST) {
+        return DSERR_BUFFERLOST;
+    }
+    if (!(status & DSBSTATUS_PLAYING)) {
+        return AUDCLNT_E_DEVICE_INVALIDATED;
+    }
 
     hr = IDirectSoundBuffer_GetCurrentPosition(dsb, &ppos, &wpos);
     if (FAILED(hr)) {
@@ -460,13 +476,23 @@ static HRESULT dsound_update_out(HWVoiceOut *hw, int64_t now)
     if (ds->first_time) {
         ds->first_time = false;
         ds->primed = false;
+        ds->stall_ns = 0;
     } else {
+        int64_t since_ns = now - ds->play_ns;
+
+        if (played > 0) {
+            ds->progressed = true;
+        }
+        if (dsound_play_stalled(&ds->stall_ns, played, since_ns,
+                                ds->buffer_ns)) {
+            return AUDCLNT_E_DEVICE_INVALIDATED;
+        }
         hr = dsound_clear_out(ds, ds->play_pos, played, false);
         if (FAILED(hr)) {
             return hr;
         }
         ds->filled = dsound_filled_after(ds->filled, played,
-                                         now - ds->play_ns, ds->buffer_ns);
+                                         since_ns, ds->buffer_ns);
     }
     ds->play_pos = ppos;
     ds->play_ns = now;
@@ -566,7 +592,9 @@ static size_t dsound_buffer_get_free(HWVoiceOut *hw)
             }
         }
         if (SUCCEEDED(hr)) {
-            dsound_recovered_out(ds);
+            if (ds->progressed) {
+                dsound_recovered_out(ds);
+            }
             return hw->size_emul - ds->filled;
         }
         dsound_fail_out(ds, hr, now, buffer_lost);
